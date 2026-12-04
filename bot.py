@@ -30,8 +30,8 @@ from aiohttp import web
 BOT_TOKEN = os.environ["BOT_TOKEN"]                                       # токен от @BotFather
 COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()                  # ключ Cohere (для картинок и умной проверки оскорблений)
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "mediatory").lstrip("@").lower()   # ник владельца без @
-MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "60"))                       # длительность мута
-PORN_BAN = os.getenv("PORN_BAN", "1") == "1"                              # банить за порно навсегда (0 — только удалять)
+MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "10"))                       # длительность мута
+PORN_MUTE_SECONDS = int(os.getenv("PORN_MUTE_SECONDS", "150"))            # мут за порно в секундах (150 = 2.5 мин, 0 — только удалять)
 NOTICE_TTL = int(os.getenv("NOTICE_TTL", "30"))                           # через сколько секунд удалять уведомления бота
 CHAT_MODEL = os.getenv("COHERE_CHAT_MODEL", "command-a-03-2025")
 VISION_MODEL = os.getenv("COHERE_VISION_MODEL", "command-a-vision-07-2025")
@@ -277,6 +277,11 @@ def media_file_ids(m: Message) -> list[str]:
 
 # ───────────────────────── наказания ─────────────────────────
 
+def fmt_duration(secs: int) -> str:
+    mins = secs / 60
+    return f"{mins:g} мин".replace(".", ",") if secs % 60 else f"{secs // 60} мин"
+
+
 async def punish_porn(m: Message, bot: Bot, why: str) -> None:
     key = (m.chat.id, m.from_user.id)
     already = key in punished
@@ -285,13 +290,19 @@ async def punish_porn(m: Message, bot: Bot, why: str) -> None:
     if already:
         return          # это вторая картинка из альбома — уже наказан
     log.info("PORN chat=%s user=%s (%s)", m.chat.id, m.from_user.id, why)
-    if PORN_BAN:
+    if PORN_MUTE_SECONDS > 0:
+        secs = max(PORN_MUTE_SECONDS, 30)   # Telegram игнорирует мут короче 30 сек (считает вечным)
+        until = datetime.now(timezone.utc) + timedelta(seconds=secs)
         try:
-            await bot.ban_chat_member(m.chat.id, m.from_user.id)
-            await notice(bot, m.chat.id, f"🚫 {mention(m.from_user)} заблокирован навсегда за порнографию.")
+            await bot.restrict_chat_member(
+                m.chat.id, m.from_user.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=until,
+            )
+            await notice(bot, m.chat.id, f"🔇 {mention(m.from_user)} получил мут на {fmt_duration(secs)} за порнографию.")
         except (TelegramBadRequest, TelegramForbiddenError) as e:
-            log.warning("Не могу забанить: %s (нужно право «Блокировать пользователей»)", e)
-            await notice(bot, m.chat.id, "⚠️ Не могу забанить: дайте мне право «Блокировать пользователей».")
+            log.warning("Не могу замутить: %s (нужно право «Блокировать пользователей»)", e)
+            await notice(bot, m.chat.id, "⚠️ Не могу выдать мут: дайте мне право «Блокировать пользователей».")
     else:
         await notice(bot, m.chat.id, f"🚫 Сообщение {mention(m.from_user)} удалено: порнография.")
 
@@ -360,7 +371,7 @@ router.edited_message.register(moderate, GROUP)
 async def private_start(m: Message):
     await m.answer(
         "🛡 Я модератор чата.\n\n"
-        "• Порно — удаляю и банлю навсегда.\n"
+        f"• Порно — удаляю и даю мут на {fmt_duration(PORN_MUTE_SECONDS)}.\n"
         f"• Оскорбления @{OWNER_USERNAME} — удаляю и даю мут на {MUTE_MINUTES} мин.\n\n"
         "Добавь меня в чат и сделай админом с правами «Удалять сообщения» и «Блокировать пользователей»."
     )
@@ -387,8 +398,8 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(router)
     log.info(
-        "Старт. Владелец: @%s, мут: %s мин, бан за порно: %s, Cohere: %s",
-        OWNER_USERNAME, MUTE_MINUTES, PORN_BAN, "ключ задан" if COHERE_API_KEY else "КЛЮЧ НЕ ЗАДАН",
+        "Старт. Владелец: @%s, мут: %s мин, мут за порно: %s сек, Cohere: %s",
+        OWNER_USERNAME, MUTE_MINUTES, PORN_MUTE_SECONDS, "ключ задан" if COHERE_API_KEY else "КЛЮЧ НЕ ЗАДАН",
     )
     await start_web()
     await bot.delete_webhook(drop_pending_updates=True)

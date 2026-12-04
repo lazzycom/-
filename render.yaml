@@ -15,6 +15,6 @@ services:
       - key: OWNER_USERNAME
         value: mediatory
       - key: MUTE_MINUTES
-        value: "60"
-      - key: PORN_BAN
-        value: "1"
+        value: "10"
+      - key: PORN_MUTE_SECONDS
+        value: "150"
