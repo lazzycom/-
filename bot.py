@@ -1,9 +1,11 @@
 """
 Бот-модератор для Telegram-чата.
 
-1) Порнография (картинки, стикеры, превью видео/гифок, ссылки на порносайты):
-   сообщение удаляется, автор банится навсегда.
-2) Оскорбления владельца чата (@mediatory): сообщение удаляется, автор получает мут на 1 час.
+1) Порнография (картинки, стикеры, кадры из видео/гифок/кружков, ссылки на порносайты):
+   сообщение удаляется, автор получает короткий мут. Тёмные кадры предварительно осветляются.
+   Любой участник может ответить на сообщение с тегом бота («@бот здесь порно») — бот перепроверит его глубже.
+2) Оскорбления владельца чата: сообщение удаляется, автор получает мут.
+3) Оскорбления @religionterror: бот просто отвечает «красавчик».
 
 Переменные окружения — см. блок «Настройки» ниже.
 """
@@ -14,6 +16,7 @@ import io
 import logging
 import os
 import re
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -32,6 +35,10 @@ COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()                  # кл
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "mediatory").lstrip("@").lower()   # ник владельца без @
 MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "10"))                       # длительность мута
 PORN_MUTE_SECONDS = int(os.getenv("PORN_MUTE_SECONDS", "150"))            # мут за порно в секундах (150 = 2.5 мин, 0 — только удалять)
+PRAISE_USERNAME = os.getenv("PRAISE_USERNAME", "religionterror").lstrip("@").lower()   # за оскорбление этого ника бот отвечает «красавчик»
+PRAISE_TEXT = os.getenv("PRAISE_TEXT", "красавчик")
+VIDEO_FRAMES = int(os.getenv("VIDEO_FRAMES", "4"))                        # сколько кадров проверять из видео/кружка/гифки
+PORN_STRICT = os.getenv("PORN_STRICT", "1") == "1"                        # 1 — в сомнительных случаях (тёмный/обрезанный кадр с голым телом) считать порно
 NOTICE_TTL = int(os.getenv("NOTICE_TTL", "30"))                           # через сколько секунд удалять уведомления бота
 CHAT_MODEL = os.getenv("COHERE_CHAT_MODEL", "command-a-03-2025")
 VISION_MODEL = os.getenv("COHERE_VISION_MODEL", "command-a-vision-07-2025")
@@ -48,6 +55,9 @@ cohere_sem = asyncio.Semaphore(4)
 staff_cache: dict[int, tuple[float, set[int], int | None]] = {}
 punished: dict[tuple[int, int], float] = {}
 bg_tasks: set[asyncio.Task] = set()
+praised: set[tuple[int, int]] = set()
+report_last: dict[int, float] = {}
+BOT_USERNAME = ""
 
 
 # ───────────────────────── Cohere ─────────────────────────
@@ -76,11 +86,15 @@ async def cohere_chat(model: str, messages: list[dict], max_tokens: int = 8) -> 
 
 VISION_PROMPT = (
     "You are a content-safety classifier for a chat moderation system. "
-    "Look at the image and answer with exactly ONE word:\n"
-    "EXPLICIT — pornography, real or drawn: visible genitals, female breasts, buttocks, or a sex act.\n"
-    "SUGGESTIVE — lingerie, swimwear or erotic posing WITHOUT explicit nudity.\n"
-    "SAFE — everything else (normal photos, memes, medical or artistic non-sexual content, screenshots).\n"
-    "Answer only: EXPLICIT, SUGGESTIVE or SAFE."
+    "The image may be dark, blurry, cropped or low quality (a frame from a video or a round video message): "
+    "judge it anyway and look carefully at shapes and skin.\n"
+    "Answer with exactly ONE word:\n"
+    "EXPLICIT — pornography or nudity, real or drawn: visible genitals, anus, buttocks, female breasts or nipples, "
+    "a close-up of bare intimate body parts, or a sex act.\n"
+    "SUGGESTIVE — lingerie, swimwear or erotic posing WITHOUT nudity.\n"
+    "SAFE — everything else (normal photos, faces, clothed people, memes, medical or artistic non-sexual content, screenshots).\n"
+    + ("If the picture is dark or cropped but most likely shows a naked body or intimate body part, answer EXPLICIT.\n" if PORN_STRICT else "")
+    + "Answer only: EXPLICIT, SUGGESTIVE or SAFE."
 )
 
 INSULT_PROMPT = (
@@ -104,19 +118,123 @@ def sniff_mime(b: bytes) -> str | None:
     return None
 
 
-async def classify_image(bot: Bot, file_id: str) -> str:
-    """EXPLICIT / SUGGESTIVE / SAFE или пустая строка, если определить не удалось."""
+def enhance_image(data: bytes) -> bytes | None:
+    """Открывает картинку, уменьшает и, если она тёмная, осветляет — чтобы нейросеть лучше видела."""
+    try:
+        from PIL import Image, ImageOps, ImageStat
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        if getattr(img, "is_animated", False):
+            img.seek(0)
+        img = img.convert("RGB")
+        img.thumbnail((1280, 1280))
+        mean = ImageStat.Stat(img.convert("L")).mean[0]
+        if mean < 100:
+            img = ImageOps.autocontrast(img, cutoff=1)
+            mean = ImageStat.Stat(img.convert("L")).mean[0]
+            if mean < 120:
+                gamma = 0.55 if mean < 70 else 0.75
+                img = img.point([int(255 * ((v / 255) ** gamma)) for v in range(256)] * 3)
+        out = io.BytesIO()
+        img.save(out, "JPEG", quality=90)
+        return out.getvalue()
+    except Exception as e:
+        log.warning("enhance failed: %r", e)
+        return None
+
+
+def extract_frames(video: bytes, n: int) -> list[bytes]:
+    """Достаёт n равномерно распределённых кадров из видео (JPEG)."""
+    try:
+        import cv2
+    except Exception as e:
+        log.warning("opencv недоступен: %r", e)
+        return []
+    frames: list[bytes] = []
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+        f.write(video)
+        f.flush()
+        cap = cv2.VideoCapture(f.name)
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            idxs = [int(total * (k + 0.5) / n) for k in range(n)] if total > 1 else [0]
+            for idx in dict.fromkeys(idxs):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, fr = cap.read()
+                if not ok and idx != 0:
+                    continue
+                if ok:
+                    ok2, buf = cv2.imencode(".jpg", fr)
+                    if ok2:
+                        frames.append(buf.tobytes())
+        finally:
+            cap.release()
+    return frames
+
+
+async def download_bytes(bot: Bot, file_id: str) -> bytes:
     buf = io.BytesIO()
     try:
         await bot.download(file_id, destination=buf)
     except Exception as e:
         log.warning("download failed: %r", e)
-        return ""
-    data = buf.getvalue()
-    mime = sniff_mime(data) if data else None
-    if not mime or len(data) > 5_000_000:
-        return ""
-    url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        return b""
+    return buf.getvalue()
+
+
+async def collect_images(bot: Bot, m: Message, frames: int = VIDEO_FRAMES) -> list[bytes]:
+    """Список JPEG-картинок для проверки: фото, стикер, кадры видео/кружка/гифки, превью."""
+    out: list[bytes] = []
+
+    async def add_image(file_id: str) -> None:
+        data = await download_bytes(bot, file_id)
+        if data and len(data) <= 8_000_000:
+            img = await asyncio.to_thread(enhance_image, data)
+            if img:
+                out.append(img)
+
+    async def add_video(obj, thumb) -> None:
+        got = 0
+        if obj.file_size is None or obj.file_size <= 15_000_000:
+            data = await download_bytes(bot, obj.file_id)
+            if data:
+                for fr in await asyncio.to_thread(extract_frames, data, frames):
+                    img = await asyncio.to_thread(enhance_image, fr)
+                    if img:
+                        out.append(img)
+                        got += 1
+        if got == 0 and thumb:
+            await add_image(thumb.file_id)
+
+    if m.photo:
+        sizes = [p for p in m.photo if (p.file_size or 0) <= 4_000_000] or m.photo[:1]
+        await add_image(sizes[-1].file_id)
+    if m.sticker:
+        s = m.sticker
+        if s.is_video:
+            await add_video(s, s.thumbnail)
+        elif s.is_animated:
+            if s.thumbnail:
+                await add_image(s.thumbnail.file_id)
+        else:
+            await add_image(s.file_id)
+    for obj in (m.video, m.animation, m.video_note):
+        if obj:
+            await add_video(obj, obj.thumbnail)
+    d = m.document
+    if d:
+        if (d.mime_type or "").startswith("image/") and (d.file_size or 0) <= 4_000_000:
+            await add_image(d.file_id)
+        elif (d.mime_type or "").startswith("video/"):
+            await add_video(d, d.thumbnail)
+        elif d.thumbnail:
+            await add_image(d.thumbnail.file_id)
+    return out
+
+
+async def classify_jpeg(data: bytes) -> str:
+    """EXPLICIT / SUGGESTIVE / SAFE или пустая строка, если определить не удалось."""
+    url = f"data:image/jpeg;base64,{base64.b64encode(data).decode()}"
     out = await cohere_chat(
         VISION_MODEL,
         [{"role": "user", "content": [
@@ -131,6 +249,15 @@ async def classify_image(bot: Bot, file_id: str) -> str:
     if out:
         log.info("Непонятный ответ классификатора: %r", out[:100])
     return ""
+
+
+async def has_explicit(bot: Bot, m: Message, frames: int = VIDEO_FRAMES, limit: int = 8) -> bool:
+    images = (await collect_images(bot, m, frames))[:limit]
+    if not images:
+        return False
+    labels = await asyncio.gather(*(classify_jpeg(img) for img in images))
+    log.info("labels chat=%s msg=%s: %s", m.chat.id, m.message_id, labels)
+    return "EXPLICIT" in labels
 
 
 # ───────────────────────── текстовые правила ─────────────────────────
@@ -237,42 +364,23 @@ async def chat_staff(bot: Bot, chat_id: int) -> tuple[set[int], int | None]:
     return ids, owner
 
 
-def directed_at_owner(m: Message, text: str, owner_id: int | None) -> bool:
-    """Сообщение адресовано владельцу: ответ ему или упоминание @mediatory."""
+def directed_at_user(m: Message, text: str, username: str, user_id: int | None = None) -> bool:
+    """Сообщение адресовано пользователю: ответ ему или упоминание @ника."""
     r = m.reply_to_message
     if r and r.from_user:
         u = r.from_user
-        if (u.username or "").lower() == OWNER_USERNAME or (owner_id and u.id == owner_id):
+        if (u.username or "").lower() == username or (user_id and u.id == user_id):
             return True
     for e in (m.entities or m.caption_entities or []):
         if e.type == "text_mention" and e.user:
-            if (e.user.username or "").lower() == OWNER_USERNAME or (owner_id and e.user.id == owner_id):
+            if (e.user.username or "").lower() == username or (user_id and e.user.id == user_id):
                 return True
-    return bool(re.search(rf"@{re.escape(OWNER_USERNAME)}\b", text, re.I))
+    return bool(re.search(rf"@{re.escape(username)}\b", text, re.I))
 
 
-def media_file_ids(m: Message) -> list[str]:
-    """Что отправить на проверку: само фото или превью видео/гифки/стикера."""
-    out: list[str] = []
-    if m.photo:
-        sizes = [p for p in m.photo if (p.file_size or 0) <= 4_000_000] or m.photo[:1]
-        out.append(sizes[-1].file_id)
-    if m.sticker:
-        s = m.sticker
-        if not s.is_animated and not s.is_video:
-            out.append(s.file_id)
-        elif s.thumbnail:
-            out.append(s.thumbnail.file_id)
-    for obj in (m.video, m.animation, m.video_note):
-        if obj and obj.thumbnail:
-            out.append(obj.thumbnail.file_id)
-    d = m.document
-    if d:
-        if (d.mime_type or "").startswith("image/") and (d.file_size or 0) <= 4_000_000:
-            out.append(d.file_id)
-        elif d.thumbnail:
-            out.append(d.thumbnail.file_id)
-    return out
+def directed_at_owner(m: Message, text: str, owner_id: int | None) -> bool:
+    """Сообщение адресовано владельцу: ответ ему или упоминание @mediatory."""
+    return directed_at_user(m, text, OWNER_USERNAME, owner_id)
 
 
 # ───────────────────────── наказания ─────────────────────────
@@ -328,12 +436,39 @@ async def punish_insult(m: Message, bot: Bot) -> None:
 
 # ───────────────────────── обработка сообщений ─────────────────────────
 
+async def handle_report(m: Message, bot: Bot, staff: set[int]) -> bool:
+    """Жалоба. Возвращает True, если сообщение было жалобой и обработано."""
+    r = m.reply_to_message
+    text = m.text or m.caption or ""
+    if not (r and r.from_user and BOT_USERNAME and re.search(rf"@{re.escape(BOT_USERNAME)}\b", text, re.I)):
+        return False
+    if r.from_user.is_bot or r.sender_chat or r.from_user.id in staff:
+        return True
+    now = time.time()
+    if now - report_last.get(m.chat.id, 0) < 15:
+        return True     # не чаще раза в 15 сек на чат
+    report_last[m.chat.id] = now
+    if not COHERE_API_KEY:
+        return True
+    log.info("REPORT chat=%s by=%s on=%s", m.chat.id, m.from_user.id, r.message_id)
+    if await has_explicit(bot, r, frames=max(VIDEO_FRAMES, 6), limit=10):
+        await punish_porn(r, bot, "report")
+    else:
+        await notice(bot, m.chat.id, "🔍 Проверил внимательно — откровенного порно не нашёл.")
+    return True
+
+
 async def moderate(m: Message, bot: Bot) -> None:
     if m.from_user is None or m.from_user.is_bot or m.sender_chat:
         return          # анонимные админы, каналы и боты не трогаем
     uid = m.from_user.id
 
     staff, owner_id = await chat_staff(bot, m.chat.id)
+
+    # жалоба: ответ на чужое сообщение с тегом бота («@бот здесь порно»)
+    if await handle_report(m, bot, staff):
+        return
+
     if uid in staff:
         return          # админов и владельца не трогаем
 
@@ -350,17 +485,29 @@ async def moderate(m: Message, bot: Bot) -> None:
         await punish_porn(m, bot, "porn link")
         return
 
-    # 2) порно: картинки/превью
-    if COHERE_API_KEY:
-        for fid in media_file_ids(m)[:3]:
-            label = await classify_image(bot, fid)
-            if label == "EXPLICIT":
-                await punish_porn(m, bot, "image")
-                return
+    # 2) порно: картинки, стикеры, кадры из видео/кружков/гифок
+    if COHERE_API_KEY and await has_explicit(bot, m):
+        await punish_porn(m, bot, "image")
+        return
 
     # 3) оскорбления владельца
     if text and directed_at_owner(m, text, owner_id) and await is_insult(text):
         await punish_insult(m, bot)
+        return
+
+    # 4) оскорбления @religionterror — без наказания, просто отвечаем «красавчик»
+    if text and PRAISE_USERNAME and directed_at_user(m, text, PRAISE_USERNAME) and await is_insult(text):
+        key = (m.chat.id, m.message_id)
+        if key in praised:
+            return      # на это сообщение уже ответили (например, после редактирования)
+        praised.add(key)
+        if len(praised) > 5000:
+            praised.clear()
+        log.info("PRAISE chat=%s user=%s", m.chat.id, uid)
+        try:
+            await m.reply(PRAISE_TEXT)
+        except (TelegramBadRequest, TelegramForbiddenError) as e:
+            log.warning("Не могу ответить: %s", e)
 
 
 router.message.register(moderate, GROUP)
@@ -392,9 +539,10 @@ async def start_web() -> None:
 
 
 async def main() -> None:
-    global http
+    global http, BOT_USERNAME
     http = aiohttp.ClientSession()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    BOT_USERNAME = ((await bot.me()).username or "").lower()
     dp = Dispatcher()
     dp.include_router(router)
     log.info(

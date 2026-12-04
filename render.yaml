@@ -18,3 +18,11 @@ services:
         value: "10"
       - key: PORN_MUTE_SECONDS
         value: "150"
+      - key: PRAISE_USERNAME
+        value: religionterror
+      - key: PRAISE_TEXT
+        value: красавчик
+      - key: VIDEO_FRAMES
+        value: "4"
+      - key: PORN_STRICT
+        value: "1"
