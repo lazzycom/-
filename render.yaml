@@ -1,0 +1,20 @@
+services:
+  - type: worker
+    name: moderator-bot
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: BOT_TOKEN
+        sync: false
+      - key: COHERE_API_KEY
+        sync: false
+      - key: OWNER_USERNAME
+        value: mediatory
+      - key: MUTE_MINUTES
+        value: "60"
+      - key: PORN_BAN
+        value: "1"
