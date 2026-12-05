@@ -26,3 +26,5 @@ services:
         value: "4"
       - key: PORN_STRICT
         value: "1"
+      - key: PRAISE_COOLDOWN
+        value: "3600"

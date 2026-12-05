@@ -38,6 +38,7 @@ MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "10"))                       # дл
 PORN_MUTE_SECONDS = int(os.getenv("PORN_MUTE_SECONDS", "150"))            # мут за порно в секундах (150 = 2.5 мин, 0 — только удалять)
 PRAISE_USERNAME = os.getenv("PRAISE_USERNAME", "religionterror").lstrip("@").lower()   # за оскорбление этого ника бот отвечает «красавчик»
 PRAISE_TEXT = os.getenv("PRAISE_TEXT", "")
+PRAISE_COOLDOWN = int(os.getenv("PRAISE_COOLDOWN", "3600"))                # не чаще одного «красавчика» в чат раз в столько секунд (3600 = час)
 VIDEO_FRAMES = int(os.getenv("VIDEO_FRAMES", "4"))                        # сколько кадров проверять из видео/кружка/гифки
 PORN_STRICT = os.getenv("PORN_STRICT", "1") == "1"                        # 1 — в сомнительных случаях (тёмный/обрезанный кадр с голым телом) считать порно
 NOTICE_TTL = int(os.getenv("NOTICE_TTL", "30"))                           # через сколько секунд удалять уведомления бота
@@ -57,6 +58,7 @@ staff_cache: dict[int, tuple[float, set[int], int | None]] = {}
 punished: dict[tuple[int, int], float] = {}
 bg_tasks: set[asyncio.Task] = set()
 praised: set[tuple[int, int]] = set()
+praise_last: dict[int, float] = {}
 IMG_DIR = Path(__file__).parent / "images"
 GIF_PORN = "muted.png"            # картинка «Замьюченный» — мут за порно
 GIF_INSULT = "muted.png"          # картинка «Замьюченный» — мут за оскорбление владельца
@@ -534,12 +536,17 @@ async def moderate(m: Message, bot: Bot) -> None:
         await punish_insult(m, bot)
         return
 
-    # 4) оскорбления @religionterror — без наказания, просто отвечаем «красавчик»
-    if text and PRAISE_USERNAME and directed_at_user(m, text, PRAISE_USERNAME) and await is_insult(text):
+    # 4) оскорбления @religionterror — без наказания, отвечаем «красавчик» (не чаще раза в PRAISE_COOLDOWN сек на чат)
+    if text and PRAISE_USERNAME and directed_at_user(m, text, PRAISE_USERNAME):
+        if time.time() - praise_last.get(m.chat.id, 0) < PRAISE_COOLDOWN:
+            return      # недавно уже отвечали — молчим (и Cohere зря не дёргаем)
+        if not await is_insult(text):
+            return
         key = (m.chat.id, m.message_id)
         if key in praised:
             return      # на это сообщение уже ответили (например, после редактирования)
         praised.add(key)
+        praise_last[m.chat.id] = time.time()
         if len(praised) > 5000:
             praised.clear()
         log.info("PRAISE chat=%s user=%s", m.chat.id, uid)
