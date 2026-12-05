@@ -40,8 +40,8 @@ PRAISE_USERNAME = os.getenv("PRAISE_USERNAME", "religionterror").lstrip("@").low
 PRAISE_TEXT = os.getenv("PRAISE_TEXT", "")
 PRAISE_COOLDOWN = int(os.getenv("PRAISE_COOLDOWN", "3600"))                # не чаще одного «красавчика» в чат раз в столько секунд (3600 = час)
 VIDEO_FRAMES = int(os.getenv("VIDEO_FRAMES", "4"))                        # сколько кадров проверять из видео/кружка/гифки
-PORN_STRICT = os.getenv("PORN_STRICT", "1") == "1"                        # 1 — в сомнительных случаях (тёмный/обрезанный кадр с голым телом) считать порно
-NOTICE_TTL = int(os.getenv("NOTICE_TTL", "30"))                           # через сколько секунд удалять уведомления бота
+PORN_STRICT = os.getenv("PORN_STRICT", "0") == "1"                        # 0 — наказывать только за явную наготу; 1 — и за сомнительные/тёмные кадры
+NOTICE_TTL = int(os.getenv("NOTICE_TTL", "8"))                           # через сколько секунд удалять уведомления бота
 CHAT_MODEL = os.getenv("COHERE_CHAT_MODEL", "command-a-03-2025")
 VISION_MODEL = os.getenv("COHERE_VISION_MODEL", "command-a-vision-07-2025")
 
@@ -94,14 +94,17 @@ async def cohere_chat(model: str, messages: list[dict], max_tokens: int = 8) -> 
 
 VISION_PROMPT = (
     "You are a content-safety classifier for a chat moderation system. "
-    "The image may be dark, blurry, cropped or low quality (a frame from a video or a round video message): "
-    "judge it anyway and look carefully at shapes and skin.\n"
+    "The image may be dark, blurry or low quality (a frame from a video or a round video message): "
+    "judge it anyway, but be CONSERVATIVE.\n"
     "Answer with exactly ONE word:\n"
-    "EXPLICIT — pornography or nudity, real or drawn: visible genitals, anus, buttocks, female breasts or nipples, "
-    "a close-up of bare intimate body parts, or a sex act.\n"
-    "SUGGESTIVE — lingerie, swimwear or erotic posing WITHOUT nudity.\n"
+    "EXPLICIT — ONLY when nudity is clearly and unmistakably visible: bare buttocks, bare breasts or nipples, "
+    "genitals, or a sex act, real or drawn. The nude body part must be plainly recognizable.\n"
+    "SUGGESTIVE — anything partial or uncertain: partly covered or barely visible body parts, underboob or sideboob, "
+    "cleavage, underwear, lingerie, swimwear, shirtless torso, bare legs or back, erotic posing, "
+    "or a dark/blurry/cropped image where you cannot clearly tell whether nudity is shown.\n"
     "SAFE — everything else (normal photos, faces, clothed people, memes, medical or artistic non-sexual content, screenshots).\n"
-    + ("If the picture is dark or cropped but most likely shows a naked body or intimate body part, answer EXPLICIT.\n" if PORN_STRICT else "")
+    + ("If a dark or cropped picture most likely shows a naked body or intimate body part, answer EXPLICIT.\n" if PORN_STRICT else
+       "If you are not sure that nudity is clearly visible, do NOT answer EXPLICIT.\n")
     + "Answer only: EXPLICIT, SUGGESTIVE or SAFE."
 )
 
