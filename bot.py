@@ -18,6 +18,7 @@ import os
 import re
 import tempfile
 import time
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -26,7 +27,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import CommandStart
-from aiogram.types import ChatPermissions, Message
+from aiogram.types import ChatPermissions, FSInputFile, Message
 from aiohttp import web
 
 # ───────────────────────── Настройки ─────────────────────────
@@ -56,6 +57,11 @@ staff_cache: dict[int, tuple[float, set[int], int | None]] = {}
 punished: dict[tuple[int, int], float] = {}
 bg_tasks: set[asyncio.Task] = set()
 praised: set[tuple[int, int]] = set()
+GIF_DIR = Path(__file__).parent / "gifs"
+GIF_PORN = "angry.gif"            # красный злой эмодзи — мут за порно
+GIF_INSULT = "muted.gif"          # птенчик «ты в муте» — мут за оскорбление владельца
+GIF_PRAISE = "megaharosh.gif"     # «Айси Мегахарош» — ответ на оскорбление @religionterror
+gif_ids: dict[str, str] = {}      # кэш file_id, чтобы не загружать гифку каждый раз
 report_last: dict[int, float] = {}
 BOT_USERNAME = ""
 
@@ -341,6 +347,38 @@ async def notice(bot: Bot, chat_id: int, text: str) -> None:
         spawn(delete_later(bot, chat_id, msg.message_id, NOTICE_TTL))
 
 
+async def send_gif(bot: Bot, chat_id: int, name: str, caption: str = "", reply_to: int | None = None) -> int | None:
+    """Отправляет гифку из папки gifs/. Возвращает message_id или None, если не вышло."""
+    src = gif_ids.get(name)
+    if src is None:
+        path = GIF_DIR / name
+        if not path.exists():
+            log.warning("Нет файла гифки: %s", path)
+            return None
+        src = FSInputFile(path)
+    try:
+        msg = await bot.send_animation(
+            chat_id, src, caption=caption or None,
+            reply_to_message_id=reply_to, allow_sending_without_reply=True,
+        )
+    except (TelegramBadRequest, TelegramForbiddenError) as e:
+        log.warning("Не могу отправить гифку %s: %s", name, e)
+        gif_ids.pop(name, None)
+        return None
+    if msg.animation:
+        gif_ids[name] = msg.animation.file_id
+    return msg.message_id
+
+
+async def notice_gif(bot: Bot, chat_id: int, text: str, gif: str) -> None:
+    """Уведомление гифкой с подписью (если гифки нет — обычным текстом). Удаляется через NOTICE_TTL."""
+    mid = await send_gif(bot, chat_id, gif, caption=text)
+    if mid is None:
+        await notice(bot, chat_id, text)
+    elif NOTICE_TTL > 0:
+        spawn(delete_later(bot, chat_id, mid, NOTICE_TTL))
+
+
 async def safe_delete(m: Message) -> None:
     try:
         await m.delete()
@@ -407,7 +445,7 @@ async def punish_porn(m: Message, bot: Bot, why: str) -> None:
                 permissions=ChatPermissions(can_send_messages=False),
                 until_date=until,
             )
-            await notice(bot, m.chat.id, f"🔇 {mention(m.from_user)} получил мут на {fmt_duration(secs)} за порнографию.")
+            await notice_gif(bot, m.chat.id, f"🔇 {mention(m.from_user)} получил мут на {fmt_duration(secs)} за порнографию.", GIF_PORN)
         except (TelegramBadRequest, TelegramForbiddenError) as e:
             log.warning("Не могу замутить: %s (нужно право «Блокировать пользователей»)", e)
             await notice(bot, m.chat.id, "⚠️ Не могу выдать мут: дайте мне право «Блокировать пользователей».")
@@ -425,9 +463,10 @@ async def punish_insult(m: Message, bot: Bot) -> None:
             permissions=ChatPermissions(can_send_messages=False),
             until_date=until,
         )
-        await notice(
+        await notice_gif(
             bot, m.chat.id,
             f"🔇 {mention(m.from_user)} получил мут на {MUTE_MINUTES} мин. за оскорбление владельца чата.",
+            GIF_INSULT,
         )
     except (TelegramBadRequest, TelegramForbiddenError) as e:
         log.warning("Не могу замутить: %s (нужно право «Блокировать пользователей»)", e)
@@ -504,10 +543,11 @@ async def moderate(m: Message, bot: Bot) -> None:
         if len(praised) > 5000:
             praised.clear()
         log.info("PRAISE chat=%s user=%s", m.chat.id, uid)
-        try:
-            await m.reply(PRAISE_TEXT)
-        except (TelegramBadRequest, TelegramForbiddenError) as e:
-            log.warning("Не могу ответить: %s", e)
+        if await send_gif(bot, m.chat.id, GIF_PRAISE, caption=PRAISE_TEXT, reply_to=m.message_id) is None and PRAISE_TEXT:
+            try:
+                await m.reply(PRAISE_TEXT)
+            except (TelegramBadRequest, TelegramForbiddenError) as e:
+                log.warning("Не могу ответить: %s", e)
 
 
 router.message.register(moderate, GROUP)
