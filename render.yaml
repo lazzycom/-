@@ -21,7 +21,7 @@ services:
       - key: PRAISE_USERNAME
         value: religionterror
       - key: PRAISE_TEXT
-        value: красавчик
+        value: ""
       - key: VIDEO_FRAMES
         value: "4"
       - key: PORN_STRICT

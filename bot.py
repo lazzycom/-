@@ -37,7 +37,7 @@ OWNER_USERNAME = os.getenv("OWNER_USERNAME", "mediatory").lstrip("@").lower()   
 MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "10"))                       # длительность мута
 PORN_MUTE_SECONDS = int(os.getenv("PORN_MUTE_SECONDS", "150"))            # мут за порно в секундах (150 = 2.5 мин, 0 — только удалять)
 PRAISE_USERNAME = os.getenv("PRAISE_USERNAME", "religionterror").lstrip("@").lower()   # за оскорбление этого ника бот отвечает «красавчик»
-PRAISE_TEXT = os.getenv("PRAISE_TEXT", "красавчик")
+PRAISE_TEXT = os.getenv("PRAISE_TEXT", "")
 VIDEO_FRAMES = int(os.getenv("VIDEO_FRAMES", "4"))                        # сколько кадров проверять из видео/кружка/гифки
 PORN_STRICT = os.getenv("PORN_STRICT", "1") == "1"                        # 1 — в сомнительных случаях (тёмный/обрезанный кадр с голым телом) считать порно
 NOTICE_TTL = int(os.getenv("NOTICE_TTL", "30"))                           # через сколько секунд удалять уведомления бота
@@ -57,11 +57,11 @@ staff_cache: dict[int, tuple[float, set[int], int | None]] = {}
 punished: dict[tuple[int, int], float] = {}
 bg_tasks: set[asyncio.Task] = set()
 praised: set[tuple[int, int]] = set()
-GIF_DIR = Path(__file__).parent / "gifs"
-GIF_PORN = "angry.gif"            # красный злой эмодзи — мут за порно
-GIF_INSULT = "muted.gif"          # птенчик «ты в муте» — мут за оскорбление владельца
-GIF_PRAISE = "megaharosh.gif"     # «Айси Мегахарош» — ответ на оскорбление @religionterror
-gif_ids: dict[str, str] = {}      # кэш file_id, чтобы не загружать гифку каждый раз
+IMG_DIR = Path(__file__).parent / "images"
+GIF_PORN = "muted.png"            # картинка «Замьюченный» — мут за порно
+GIF_INSULT = "muted.png"          # картинка «Замьюченный» — мут за оскорбление владельца
+GIF_PRAISE = "krasavchik.png"     # картинка «Красавчик» — ответ на оскорбление @religionterror
+gif_ids: dict[str, str] = {}      # кэш file_id, чтобы не загружать картинку каждый раз
 report_last: dict[int, float] = {}
 BOT_USERNAME = ""
 
@@ -348,30 +348,30 @@ async def notice(bot: Bot, chat_id: int, text: str) -> None:
 
 
 async def send_gif(bot: Bot, chat_id: int, name: str, caption: str = "", reply_to: int | None = None) -> int | None:
-    """Отправляет гифку из папки gifs/. Возвращает message_id или None, если не вышло."""
+    """Отправляет картинку из папки images/. Возвращает message_id или None, если не вышло."""
     src = gif_ids.get(name)
     if src is None:
-        path = GIF_DIR / name
+        path = IMG_DIR / name
         if not path.exists():
-            log.warning("Нет файла гифки: %s", path)
+            log.warning("Нет файла картинки: %s", path)
             return None
         src = FSInputFile(path)
     try:
-        msg = await bot.send_animation(
+        msg = await bot.send_photo(
             chat_id, src, caption=caption or None,
             reply_to_message_id=reply_to, allow_sending_without_reply=True,
         )
     except (TelegramBadRequest, TelegramForbiddenError) as e:
-        log.warning("Не могу отправить гифку %s: %s", name, e)
+        log.warning("Не могу отправить картинку %s: %s", name, e)
         gif_ids.pop(name, None)
         return None
-    if msg.animation:
-        gif_ids[name] = msg.animation.file_id
+    if msg.photo:
+        gif_ids[name] = msg.photo[-1].file_id
     return msg.message_id
 
 
 async def notice_gif(bot: Bot, chat_id: int, text: str, gif: str) -> None:
-    """Уведомление гифкой с подписью (если гифки нет — обычным текстом). Удаляется через NOTICE_TTL."""
+    """Уведомление картинкой с подписью (если гифки нет — обычным текстом). Удаляется через NOTICE_TTL."""
     mid = await send_gif(bot, chat_id, gif, caption=text)
     if mid is None:
         await notice(bot, chat_id, text)
