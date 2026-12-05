@@ -109,11 +109,15 @@ VISION_PROMPT = (
 )
 
 INSULT_PROMPT = (
-    "Ты модератор русскоязычного чата. Тебе дают сообщение, которое адресовано владельцу чата "
-    "(через @упоминание или ответом на его сообщение). Определи, оскорбляет ли автор самого владельца: "
-    "оскорбления, унижения, обзывательства, мат в его адрес, угрозы. "
-    "Обычный вопрос, просьба, вежливая или резкая критика без оскорблений, шутка без унижения, "
-    "мат не в адрес владельца — это OK. Ответь одним словом: INSULT или OK."
+    "Ты модератор русскоязычного чата. Тебе дают сообщение, которое адресовано определённому человеку "
+    "(«цели»): через @упоминание или ответом на его сообщение. Определи, оскорбляет ли автор САМУ ЦЕЛЬ: "
+    "оскорбления, унижения, обзывательства, мат или угрозы лично в её адрес.\n"
+    "Это OK (не оскорбление цели), если: ругань, угрозы или грубые слова относятся к ТРЕТЬЕМУ лицу "
+    "(например, цель рассказывает про своего мужа, врага или знакомого, а автор советует или проклинает именно его), "
+    "если это сочувствие, совет, шутка без унижения цели, обычный вопрос, резкая критика без оскорблений. "
+    "Местоимения «он/его/ей/её» всегда уточняй по контексту: если из контекста видно, что речь не о цели — это OK. "
+    "Когда не уверен, что оскорбление направлено именно на цель — отвечай OK.\n"
+    "Ответь одним словом: INSULT или OK."
 )
 
 
@@ -307,18 +311,38 @@ PORN_LINK_RE = re.compile(
 )
 
 
-async def is_insult(text: str) -> bool:
+def reply_context(m: Message) -> str:
+    """Текст сообщения, на которое ответили, с именем автора (для понимания, о ком речь)."""
+    r = m.reply_to_message
+    if not r:
+        return ""
+    body = (r.text or r.caption or "").strip()
+    if not body:
+        return ""
+    who = r.from_user.full_name if r.from_user else "кто-то"
+    uname = f" (@{r.from_user.username})" if r.from_user and r.from_user.username else ""
+    return f"{who}{uname}: {body[:400]}"
+
+
+async def is_insult(text: str, target: str = "владелец чата", context: str = "") -> bool:
+    """Оскорбляет ли текст именно цель. context — сообщение, на которое отвечают."""
     n = norm(text)
-    if INSULT_RE.search(n):
-        return True
+    if INSULT_RE.search(n) and not context:
+        return True     # явное оскорбление без reply — сразу, без нейросети
     if COHERE_API_KEY and len(n) >= 3:
+        user_msg = f"Цель: {target}\n"
+        if context:
+            user_msg += f"Сообщение, на которое отвечают (контекст):\n{context}\n"
+        user_msg += f"Проверяемое сообщение:\n{text[:600]}"
         out = await cohere_chat(
             CHAT_MODEL,
             [{"role": "system", "content": INSULT_PROMPT},
-             {"role": "user", "content": text[:600]}],
+             {"role": "user", "content": user_msg}],
         )
         if out:
             return out.upper().startswith("INSULT")
+    if INSULT_RE.search(n):
+        return True
     # запасной вариант без нейросети: мат + обращение на «ты/вы»
     return bool(PROFANITY_RE.search(n) and SECOND_PERSON_RE.search(n))
 
@@ -535,7 +559,7 @@ async def moderate(m: Message, bot: Bot) -> None:
         return
 
     # 3) оскорбления владельца
-    if text and directed_at_owner(m, text, owner_id) and await is_insult(text):
+    if text and directed_at_owner(m, text, owner_id) and await is_insult(text, f"владелец чата (@{OWNER_USERNAME})", reply_context(m)):
         await punish_insult(m, bot)
         return
 
@@ -543,7 +567,7 @@ async def moderate(m: Message, bot: Bot) -> None:
     if text and PRAISE_USERNAME and directed_at_user(m, text, PRAISE_USERNAME):
         if time.time() - praise_last.get(m.chat.id, 0) < PRAISE_COOLDOWN:
             return      # недавно уже отвечали — молчим (и Cohere зря не дёргаем)
-        if not await is_insult(text):
+        if not await is_insult(text, f"@{PRAISE_USERNAME}", reply_context(m)):
             return
         key = (m.chat.id, m.message_id)
         if key in praised:
