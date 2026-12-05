@@ -25,7 +25,7 @@ services:
       - key: VIDEO_FRAMES
         value: "4"
       - key: PORN_STRICT
-        value: "1"
+        value: "0"
       - key: PRAISE_COOLDOWN
         value: "3600"
       - key: NOTICE_TTL
