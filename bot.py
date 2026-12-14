@@ -5,7 +5,7 @@
    сообщение удаляется, автор получает короткий мут. Тёмные кадры предварительно осветляются.
    Любой участник может ответить на сообщение с тегом бота («@бот здесь порно») — бот перепроверит его глубже.
 2) Оскорбления владельца чата: сообщение удаляется, автор получает мут.
-3) Оскорбления @religionterror: бот просто отвечает «красавчик».
+   Нейросеть сама отличает настоящее оскорбление от шутки, сарказма, комплимента с матом и дружеской перепалки.
 
 Переменные окружения — см. блок «Настройки» ниже.
 """
@@ -36,9 +36,6 @@ COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip()                  # кл
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "mediatory").lstrip("@").lower()   # ник владельца без @
 MUTE_MINUTES = int(os.getenv("MUTE_MINUTES", "10"))                       # длительность мута
 PORN_MUTE_SECONDS = int(os.getenv("PORN_MUTE_SECONDS", "150"))            # мут за порно в секундах (150 = 2.5 мин, 0 — только удалять)
-PRAISE_USERNAME = os.getenv("PRAISE_USERNAME", "religionterror").lstrip("@").lower()   # за оскорбление этого ника бот отвечает «красавчик»
-PRAISE_TEXT = os.getenv("PRAISE_TEXT", "")
-PRAISE_COOLDOWN = int(os.getenv("PRAISE_COOLDOWN", "3600"))                # не чаще одного «красавчика» в чат раз в столько секунд (3600 = час)
 VIDEO_FRAMES = int(os.getenv("VIDEO_FRAMES", "4"))                        # сколько кадров проверять из видео/кружка/гифки
 PORN_STRICT = os.getenv("PORN_STRICT", "0") == "1"                        # 0 — наказывать только за явную наготу; 1 — и за сомнительные/тёмные кадры
 NOTICE_TTL = int(os.getenv("NOTICE_TTL", "8"))                           # через сколько секунд удалять уведомления бота
@@ -57,12 +54,9 @@ cohere_sem = asyncio.Semaphore(4)
 staff_cache: dict[int, tuple[float, set[int], int | None]] = {}
 punished: dict[tuple[int, int], float] = {}
 bg_tasks: set[asyncio.Task] = set()
-praised: set[tuple[int, int]] = set()
-praise_last: dict[int, float] = {}
 IMG_DIR = Path(__file__).parent / "images"
 GIF_PORN = "muted.png"            # картинка «Замьюченный» — мут за порно
 GIF_INSULT = "muted.png"          # картинка «Замьюченный» — мут за оскорбление владельца
-GIF_PRAISE = "krasavchik.png"     # картинка «Красавчик» — ответ на оскорбление @religionterror
 gif_ids: dict[str, str] = {}      # кэш file_id, чтобы не загружать картинку каждый раз
 report_last: dict[int, float] = {}
 BOT_USERNAME = ""
@@ -109,14 +103,22 @@ VISION_PROMPT = (
 )
 
 INSULT_PROMPT = (
-    "Ты модератор русскоязычного чата. Тебе дают сообщение, которое адресовано определённому человеку "
-    "(«цели»): через @упоминание или ответом на его сообщение. Определи, оскорбляет ли автор САМУ ЦЕЛЬ: "
-    "оскорбления, унижения, обзывательства, мат или угрозы лично в её адрес.\n"
-    "Это OK (не оскорбление цели), если: ругань, угрозы или грубые слова относятся к ТРЕТЬЕМУ лицу "
-    "(например, цель рассказывает про своего мужа, врага или знакомого, а автор советует или проклинает именно его), "
-    "если это сочувствие, совет, шутка без унижения цели, обычный вопрос, резкая критика без оскорблений. "
-    "Местоимения «он/его/ей/её» всегда уточняй по контексту: если из контекста видно, что речь не о цели — это OK. "
-    "Когда не уверен, что оскорбление направлено именно на цель — отвечай OK.\n"
+    "Ты модератор русскоязычного чата. Тебе дают сообщение, адресованное определённому человеку "
+    "(«цели»): через @упоминание или ответом на его сообщение. Твоя задача — понять НАСТОЯЩИЙ смысл и "
+    "намерение автора, а не искать плохие слова. Ответь INSULT только если автор всерьёз, со злым умыслом "
+    "унижает, оскорбляет, обзывает или угрожает САМОЙ ЦЕЛИ.\n"
+    "Это OK (не оскорбление), если:\n"
+    "- сарказм, ирония, шутка, подкол, мем, дружеская перепалка, когда видно, что это несерьёзно и без желания унизить;\n"
+    "- мат как усилитель или междометие, а не оскорбление («ты босс блядь», «ты красавчик пиздец», "
+    "«ну ты даёшь, нахуй», «охуенно», «ты бог блин»);\n"
+    "- комплимент, похвала, восхищение, благодарность, даже если они грубо или с матом сказаны;\n"
+    "- обычный вопрос, просьба, спор, резкая критика действий без обзываний и унижения личности;\n"
+    "- ругань, угрозы или грубые слова относятся к ТРЕТЬЕМУ лицу (цель рассказывает про мужа, врага, знакомого, "
+    "а автор советует или проклинает именно его), либо к ситуации, а не к цели.\n"
+    "Слова вроде «лох», «дурак», «клоун» между своими могут быть шуткой: смотри на тон, контекст и то, "
+    "похоже ли это на настоящую злость. Местоимения «он/его/ей/её» уточняй по контексту.\n"
+    "INSULT — только когда ясно, что это серьёзное оскорбление или унижение цели. "
+    "Если есть хоть малейшее сомнение, шутка это или всерьёз — отвечай OK.\n"
     "Ответь одним словом: INSULT или OK."
 )
 
@@ -301,8 +303,6 @@ INSULT_RE = re.compile(
     r"|\b(?:чмо|лох|лохи|лоха|лошара)\b"
     r"|\b(?:иди|идите|пошел|пошла|пошли)\s+(?:на\s*хуй|нахуй|нах|на\s*хер|нахер)\w*"
 )
-PROFANITY_RE = re.compile(r"\b(?:хуй|хуе|хуя|хуи|пизд|ебат|ебал|ебан|бля|блят|сран|говн)\w*")
-SECOND_PERSON_RE = re.compile(r"\b(?:ты|тебя|тебе|тобой|твой|твоя|твои|твое|вы|вас|вам|тя)\b")
 
 PORN_LINK_RE = re.compile(
     r"(?:pornhub|xvideos|xnxx|xhamster|redtube|youporn|chaturbate|stripchat|brazzers|"
@@ -325,11 +325,12 @@ def reply_context(m: Message) -> str:
 
 
 async def is_insult(text: str, target: str = "владелец чата", context: str = "") -> bool:
-    """Оскорбляет ли текст именно цель. context — сообщение, на которое отвечают."""
+    """Оскорбляет ли текст именно цель. Решает нейросеть (понимает сарказм, шутки, мат-усилитель).
+    context — сообщение, на которое отвечают."""
     n = norm(text)
-    if INSULT_RE.search(n) and not context:
-        return True     # явное оскорбление без reply — сразу, без нейросети
-    if COHERE_API_KEY and len(n) >= 3:
+    if len(n) < 3:
+        return False
+    if COHERE_API_KEY:
         user_msg = f"Цель: {target}\n"
         if context:
             user_msg += f"Сообщение, на которое отвечают (контекст):\n{context}\n"
@@ -341,10 +342,9 @@ async def is_insult(text: str, target: str = "владелец чата", contex
         )
         if out:
             return out.upper().startswith("INSULT")
-    if INSULT_RE.search(n):
-        return True
-    # запасной вариант без нейросети: мат + обращение на «ты/вы»
-    return bool(PROFANITY_RE.search(n) and SECOND_PERSON_RE.search(n))
+    # Нейросеть недоступна (нет ключа / ошибка): наказываем только за совсем явные оскорбления,
+    # без reply-контекста. Мат + «ты» больше не считается оскорблением — это часто комплимент или шутка.
+    return bool(INSULT_RE.search(n)) and not context
 
 
 # ───────────────────────── помощники ─────────────────────────
@@ -562,26 +562,6 @@ async def moderate(m: Message, bot: Bot) -> None:
     if text and directed_at_owner(m, text, owner_id) and await is_insult(text, f"владелец чата (@{OWNER_USERNAME})", reply_context(m)):
         await punish_insult(m, bot)
         return
-
-    # 4) оскорбления @religionterror — без наказания, отвечаем «красавчик» (не чаще раза в PRAISE_COOLDOWN сек на чат)
-    if text and PRAISE_USERNAME and directed_at_user(m, text, PRAISE_USERNAME):
-        if time.time() - praise_last.get(m.chat.id, 0) < PRAISE_COOLDOWN:
-            return      # недавно уже отвечали — молчим (и Cohere зря не дёргаем)
-        if not await is_insult(text, f"@{PRAISE_USERNAME}", reply_context(m)):
-            return
-        key = (m.chat.id, m.message_id)
-        if key in praised:
-            return      # на это сообщение уже ответили (например, после редактирования)
-        praised.add(key)
-        praise_last[m.chat.id] = time.time()
-        if len(praised) > 5000:
-            praised.clear()
-        log.info("PRAISE chat=%s user=%s", m.chat.id, uid)
-        if await send_gif(bot, m.chat.id, GIF_PRAISE, caption=PRAISE_TEXT, reply_to=m.message_id) is None and PRAISE_TEXT:
-            try:
-                await m.reply(PRAISE_TEXT)
-            except (TelegramBadRequest, TelegramForbiddenError) as e:
-                log.warning("Не могу ответить: %s", e)
 
 
 router.message.register(moderate, GROUP)

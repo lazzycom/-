@@ -18,15 +18,9 @@ services:
         value: "10"
       - key: PORN_MUTE_SECONDS
         value: "150"
-      - key: PRAISE_USERNAME
-        value: religionterror
-      - key: PRAISE_TEXT
-        value: ""
       - key: VIDEO_FRAMES
         value: "4"
       - key: PORN_STRICT
         value: "0"
-      - key: PRAISE_COOLDOWN
-        value: "3600"
       - key: NOTICE_TTL
         value: "8"
